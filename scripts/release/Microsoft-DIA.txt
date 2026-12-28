@@ -1,0 +1,15 @@
+Microsoft Debug Interface Access (DIA) SDK runtime
+=================================================
+
+msdia140.dll is unmodified Microsoft Visual Studio distributable object code.
+Copyright Microsoft Corporation. All rights reserved.
+The RecastASM MIT license does not apply to this DLL.
+
+Microsoft's distribution list:
+https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution#dia-sdk
+Microsoft's Visual Studio license terms for each edition and version:
+https://visualstudio.microsoft.com/license-terms/
+
+Use the DLL with RecastASM under the applicable Microsoft terms. The DLL
+is not offered as a standalone download or licensed for separate redistribution
+by this project. RecastASM is not affiliated with or endorsed by Microsoft.

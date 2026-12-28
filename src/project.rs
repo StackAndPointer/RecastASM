@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: 2026 StackAndPointer
+// SPDX-License-Identifier: MIT
+
+mod parts;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
+
+use crate::masm;
+
+pub use recastasm::shared::{Architecture, Subsystem};
+
+pub struct Options {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub arch: Architecture,
+    pub image_base: Option<u64>,
+    pub fixed_image_base: bool,
+    pub name: Option<String>,
+    pub subsystem: Subsystem,
+    pub entry: Option<String>,
+    pub address_fixups: Option<PathBuf>,
+    pub unwind: Option<crate::scan::UnwindPlan>,
+    pub guard: Option<crate::scan::GuardPlan>,
+    pub functions_per_asm: Option<NonZeroUsize>,
+    pub pdb: Option<(PathBuf, PathBuf)>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub resources: Vec<PathBuf>,
+}
+
+pub struct Report {
+    pub directory: PathBuf,
+    pub assembly: PathBuf,
+    pub libraries: usize,
+    pub resources: usize,
+    pub address_fixups: usize,
+    pub parts: usize,
+    pub unresolved: Vec<String>,
+}
+
+type Files = BTreeMap<String, (String, PathBuf)>;
+
+pub fn create(options: &Options) -> Result<Report, String> {
+    let input = absolute(&options.input)?;
+    require_extension(&input, "asm")?;
+    let assembly = file_name(&input)?;
+    let source = fs::read(&input).map_err(|error| format!("read {}: {error}", input.display()))?;
+    let (source, address_fixups) = match &options.address_fixups {
+        Some(path) => {
+            let manifest = fs::read_to_string(path)
+                .map_err(|error| format!("read address fixups {}: {error}", path.display()))?;
+            if options.unwind.is_some() || options.guard.is_some() {
+                crate::fixups::apply_with_metadata(
+                    &source,
+                    &manifest,
+                    options.arch,
+                    options.unwind.as_ref(),
+                    options.guard.as_ref(),
+                )?
+            } else {
+                crate::fixups::apply(&source, &manifest, options.arch)?
+            }
+        }
+        None => (source, 0),
+    };
+    let source = masm::normalize_for_masm(&source, options.address_fixups.is_some())?;
+    let includes = masm::included_libraries(&source)?;
+    let pdb = options
+        .pdb
+        .as_ref()
+        .map(|(exe, entries)| {
+            if options.address_fixups.is_none() {
+                return Err("--pdb-entries for 'project' requires --address-fixups".into());
+            }
+            crate::scan::load_pdb_symbols(exe, entries)
+        })
+        .transpose()?;
+    let split = parts::split(
+        &source,
+        options.functions_per_asm,
+        pdb.as_ref().map(|pdb| &pdb.sources),
+    )?;
+    let default_name = format!("{}-Recast", &assembly[..assembly.len() - ".asm".len()]);
+    let name = normalize_name(options.name.as_deref().unwrap_or(&default_name))?;
+    if let Some(entry) = &options.entry {
+        validate_entry(entry)?;
+    }
+    if options.fixed_image_base && options.image_base.is_none() {
+        return Err("--fixed-image-base requires --image-base".into());
+    }
+    if options.arch == Architecture::X86
+        && options
+            .image_base
+            .is_some_and(|image_base| image_base > u64::from(u32::MAX))
+    {
+        return Err("x86 --image-base must fit in 32 bits".into());
+    }
+    let output = absolute(&options.output)?;
+    verify_empty(&output)?;
+    let parent = input.parent().ok_or("input has no parent directory")?;
+    let mut libraries = Files::new();
+    let mut resources = Files::new();
+    collect(&parent.join("lib"), "lib", true, &mut libraries, |_| true)?;
+    for directory in &options.lib_dirs {
+        collect(&absolute(directory)?, "lib", false, &mut libraries, |_| {
+            true
+        })?;
+    }
+    collect(parent, "lib", false, &mut libraries, |key| {
+        includes.contains_key(key)
+    })?;
+    collect(parent, "res", false, &mut resources, |_| true)?;
+    collect(
+        &parent.join("resources"),
+        "res",
+        true,
+        &mut resources,
+        |_| true,
+    )?;
+    for resource in &options.resources {
+        let path = absolute(resource)?;
+        require_extension(&path, "res")?;
+        insert_file(&mut resources, path)?;
+    }
+    let unresolved: Vec<_> = includes
+        .into_iter()
+        .filter_map(|(key, name)| (!libraries.contains_key(&key)).then_some(name))
+        .collect();
+    let parts = split
+        .as_ref()
+        .map_or(&[][..], |split| split.parts.as_slice());
+    let cmake = render_cmake(&name, assembly, parts, options, &libraries, &resources);
+    let subsystem = match options.subsystem {
+        Subsystem::Console => "console",
+        Subsystem::Windows => "windows",
+    };
+    let entry = options.entry.as_deref().unwrap_or("linker default");
+    let mut readme = format!(
+        "# {name}\n\nGenerated by RecastASM {version}.\n\n\
+         - Layout: Relocatable (symbolic MASM and linker layout)\n\
+         - Target: Windows {architecture} executable\n- Assembler: Microsoft MASM (`{assembler}`)\n\
+         - Subsystem: {subsystem}\n- Entry point: `{entry}`\n- Assembly: `src/{assembly}`\n\
+         - Local libraries: {libraries}\n- Resource files: {resources}\n\n\
+         ```powershell\npwsh -NoProfile -File .\\build.ps1 -Configuration Release\n```\n\n\
+         Edit the assembly and rerun `build.ps1` without `-StabilizeLayout`. Keep referenced labels \
+         or update their users. Only symbolic references follow moved code and data; review raw \
+         constants and embedded bytes before moving their targets.\n\n\
+         A successful build does not prove that the executable behaves identically to the original.\n",
+        version = env!("CARGO_PKG_VERSION"),
+        architecture = options.arch.name(),
+        assembler = options.arch.masm(),
+        subsystem = subsystem,
+        entry = entry,
+        assembly = assembly,
+        libraries = libraries.len(),
+        resources = resources.len()
+    );
+    if !parts.is_empty() {
+        readme.push_str(
+            "\n`src/parts/` contains editable procedure fragments listed in `asm-parts.tsv`. \
+             The main assembly includes them in the original order; only the main file is assembled.\n",
+        );
+    }
+    if !unresolved.is_empty() {
+        readme.push_str("\nThese `INCLUDELIB` names must be available to the linker:\n");
+        for library in &unresolved {
+            readme.push_str(&format!("- `{library}`\n"));
+        }
+    }
+
+    fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
+    let source_dir = output.join("src");
+    create_dir(&source_dir)?;
+    let destination = source_dir.join(assembly);
+    if let Some(split) = &split {
+        write_new(&destination, &split.master)?;
+        let mut index = String::from("Assembly\tProcedures\tPdbSource\n");
+        for part in &split.parts {
+            let path = source_dir.join(&part.path);
+            fs::create_dir_all(path.parent().unwrap())
+                .map_err(|error| format!("create directory for {}: {error}", path.display()))?;
+            write_new(&path, part.bytes)?;
+            index.push_str(&format!(
+                "src/{}\t{}\t{}\n",
+                part.path,
+                part.procedures,
+                part.source.unwrap_or("")
+            ));
+        }
+        write_new(&output.join("asm-parts.tsv"), index.as_bytes())?;
+    } else {
+        write_new(&destination, &source)?;
+    }
+    copy_files(&output.join("lib"), &libraries)?;
+    copy_files(&output.join("resources"), &resources)?;
+    write_build_script(
+        &output,
+        options.arch,
+        include_str!("project/templates/build.ps1"),
+    )?;
+    write_new(&output.join("README.md"), readme.as_bytes())?;
+    write_new(&output.join(".gitignore"), b"build/\nbin/\n")?;
+    write_new(&output.join("CMakeLists.txt"), cmake.as_bytes())?;
+
+    Ok(Report {
+        directory: output,
+        assembly: destination,
+        libraries: libraries.len(),
+        resources: resources.len(),
+        address_fixups,
+        parts: parts.len(),
+        unresolved,
+    })
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|error| format!("resolve {}: {error}", path.display()))
+}
+
+fn verify_empty(output: &Path) -> Result<(), String> {
+    match fs::read_dir(output) {
+        Ok(mut entries) => {
+            if entries.next().is_none() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "output directory is not empty: {}",
+                    output.display()
+                ))
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "open output directory {}: {error}",
+            output.display()
+        )),
+    }
+}
+
+fn require_extension(path: &Path, extension: &str) -> Result<(), String> {
+    if has_extension(path, extension) {
+        Ok(())
+    } else {
+        Err(format!("expected a .{extension} file: {}", path.display()))
+    }
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+}
+
+fn file_name(path: &Path) -> Result<&str, String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            !name
+                .chars()
+                .any(|c| c.is_control() || r#"<>:"/\|?*;$"#.contains(c))
+                && !name.ends_with(['.', ' '])
+        })
+        .ok_or_else(|| format!("unsupported CMake/Windows file name: {}", path.display()))
+}
+
+fn normalize_name(name: &str) -> Result<String, String> {
+    let mut normalized = String::new();
+    let mut separator = false;
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+            if separator {
+                normalized.push('-');
+                separator = false;
+            }
+            normalized.push(c);
+        } else {
+            separator = true;
+        }
+    }
+    let normalized = normalized.trim_matches(['-', '.']);
+    if !normalized.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        return Err("--name must contain an ASCII letter or digit".into());
+    }
+    let base = normalized
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base.as_bytes()[3].is_ascii_digit())
+    {
+        return Err(format!("'{normalized}' is a reserved Windows output name"));
+    }
+    Ok(normalized.to_owned())
+}
+
+fn validate_entry(entry: &str) -> Result<(), String> {
+    let valid = |c: u8| c.is_ascii_alphabetic() || b"_.$?@".contains(&c);
+    let mut bytes = entry.bytes();
+    if bytes.next().is_some_and(valid) && bytes.all(|c| valid(c) || c.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err("--entry must be one MASM symbol".into())
+    }
+}
+
+fn collect(
+    directory: &Path,
+    extension: &str,
+    optional: bool,
+    files: &mut Files,
+    predicate: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if optional && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("open {}: {error}", directory.display())),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("enumerate {}: {error}", directory.display()))?
+            .path();
+        if has_extension(&path, extension)
+            && path.is_file()
+            && predicate(&file_name(&path)?.to_ascii_lowercase())
+        {
+            insert_file(files, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_file(files: &mut Files, path: PathBuf) -> Result<(), String> {
+    let name = file_name(&path)?.to_owned();
+    let absolute = fs::canonicalize(&path)
+        .map_err(|error| format!("resolve sidecar {}: {error}", path.display()))?;
+    if !absolute.is_file() {
+        return Err(format!("expected a sidecar file: {}", path.display()));
+    }
+    match files.entry(name.to_ascii_lowercase()) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert((name, absolute));
+        }
+        std::collections::btree_map::Entry::Occupied(slot) => {
+            if slot.get().1 != absolute {
+                return Err(format!(
+                    "multiple sidecar files named '{name}': {} and {}",
+                    slot.get().1.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir(path).map_err(|error| format!("create {}: {error}", path.display()))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+fn copy_files(directory: &Path, files: &Files) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    create_dir(directory)?;
+    for (name, source) in files.values() {
+        let target = directory.join(name);
+        let result = (|| -> io::Result<()> {
+            let mut file = fs::File::open(source)?;
+            let mut output = fs::File::create_new(&target)?;
+            io::copy(&mut file, &mut output)?;
+            Ok(())
+        })();
+        result.map_err(|error| {
+            format!("copy {} to {}: {error}", source.display(), target.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn render_cmake(
+    name: &str,
+    assembly: &str,
+    parts: &[parts::Part<'_>],
+    options: &Options,
+    libraries: &Files,
+    resources: &Files,
+) -> String {
+    let pointer_size = options.arch.pointer_size();
+    let machine = machine(options.arch);
+    let architecture = options.arch.name();
+    let asm_flags = asm_flags(options.arch);
+    let target = format!(
+        "recastasm_{}",
+        name.replace(['-', '.'], "_").trim_matches('_')
+    );
+    let kind = if options.subsystem == Subsystem::Windows {
+        " WIN32"
+    } else {
+        ""
+    };
+    let mut cmake = format!(
+        r#"cmake_minimum_required(VERSION 3.26)
+set(CMAKE_ASM_MASM_FLAGS_INIT "{asm_flags}")
+project({target} LANGUAGES C ASM_MASM)
+
+if(NOT WIN32 OR NOT CMAKE_C_COMPILER_ID STREQUAL "MSVC" OR NOT CMAKE_ASM_MASM_COMPILER_ID STREQUAL "MSVC"
+    OR NOT CMAKE_SIZEOF_VOID_P EQUAL {pointer_size})
+  message(FATAL_ERROR "This project requires the Microsoft {architecture} C and MASM toolchains.")
+endif()
+
+add_executable({target}{kind} "${{CMAKE_CURRENT_SOURCE_DIR}}/src/{assembly}")
+set_target_properties({target} PROPERTIES
+  OUTPUT_NAME "{name}"
+  LINKER_LANGUAGE C
+  RUNTIME_OUTPUT_DIRECTORY "${{CMAKE_CURRENT_SOURCE_DIR}}/bin/$<CONFIG>"
+)
+target_link_options({target} PRIVATE
+  "/MACHINE:{machine}"
+"#,
+        asm_flags = asm_flags,
+        pointer_size = pointer_size,
+        architecture = architecture,
+        machine = machine
+    );
+    if options.arch == Architecture::X86 {
+        cmake.push_str("  \"/SAFESEH\"\n");
+    }
+    if options.guard.is_some() {
+        cmake.push_str("  \"/GUARD:CF\"\n  \"/DYNAMICBASE\"\n");
+    }
+    if !resources.is_empty() {
+        cmake.push_str("  \"/MANIFEST:NO\"\n");
+    }
+    if let Some(entry) = &options.entry {
+        cmake.push_str(&format!(
+            "  \"/ENTRY:{}\"\n",
+            entry_for_link(options.arch, entry).replace('$', "\\$")
+        ));
+    }
+    if let Some(image_base) = options.image_base {
+        cmake.push_str(&format!("  \"/BASE:0x{image_base:X}\"\n"));
+    }
+    if options.fixed_image_base {
+        cmake.push_str("  \"/FIXED\"\n");
+    }
+    cmake.push_str(")\n");
+
+    if !parts.is_empty() {
+        cmake.push_str(&format!(
+            "target_include_directories({target} PRIVATE \"${{CMAKE_CURRENT_SOURCE_DIR}}/src\")\n\
+             set_property(SOURCE \"${{CMAKE_CURRENT_SOURCE_DIR}}/src/{assembly}\" \
+             APPEND PROPERTY OBJECT_DEPENDS\n"
+        ));
+        for part in parts {
+            cmake.push_str(&format!(
+                "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/src/{}\"\n",
+                part.path
+            ));
+        }
+        cmake.push_str(")\n");
+    }
+
+    if !libraries.is_empty() {
+        cmake.push_str(&format!(
+            "target_link_directories({target} PRIVATE \"${{CMAKE_CURRENT_SOURCE_DIR}}/lib\")\n"
+        ));
+    }
+    if !libraries.is_empty() || !resources.is_empty() {
+        cmake.push_str(&format!("target_link_libraries({target} PRIVATE\n"));
+        for (directory, files) in [("lib", libraries), ("resources", resources)] {
+            for (file, _) in files.values() {
+                cmake.push_str(&format!(
+                    "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/{directory}/{file}\"\n"
+                ));
+            }
+        }
+        cmake.push_str(")\n");
+    }
+    cmake
+}
+
+pub(crate) fn write_build_script(
+    output: &Path,
+    arch: Architecture,
+    template: &str,
+) -> Result<(), String> {
+    let script = template
+        .replace("__RECASTASM_ARCH__", arch.name())
+        .replace("__RECASTASM_MASM__", arch.masm());
+    write_new(&output.join("build.ps1"), script.as_bytes())?;
+    write_new(
+        &output.join("LICENSE-RecastASM.txt"),
+        include_bytes!("../LICENSE"),
+    )
+}
+
+fn machine(arch: Architecture) -> &'static str {
+    match arch {
+        Architecture::X86 => "X86",
+        Architecture::X64 => "X64",
+    }
+}
+
+fn asm_flags(arch: Architecture) -> &'static str {
+    match arch {
+        Architecture::X86 => "/nologo /safeseh",
+        Architecture::X64 => "/nologo",
+    }
+}
+
+fn entry_for_link(arch: Architecture, entry: &str) -> &str {
+    match arch {
+        // The x86 linker decorates /ENTRY with one leading underscore,
+        // while MASM PUBLIC symbols are already decorated in the export.
+        Architecture::X86 => entry.strip_prefix('_').unwrap_or(entry),
+        Architecture::X64 => entry,
+    }
+}

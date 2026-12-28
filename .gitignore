@@ -1,0 +1,20 @@
+# Local SDKs, samples, and generated projects
+/.tools/
+/artifacts/
+
+# Build output and tool scratch files
+/target/
+__pycache__/
+*.pyc
+/*.exe
+/*.dll
+/*.pdb
+/*.gtirb
+**/bin/
+**/obj/
+**/build/
+/*.exp
+/*.obj
+/*.lnk
+/*.lib
+/*.res

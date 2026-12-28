@@ -1,0 +1,16 @@
+// SPDX-FileCopyrightText: 2026 StackAndPointer
+// SPDX-License-Identifier: AGPL-3.0-or-later
+PE_FIELD("msvc-vftable", "code", 8, "pe-data-bounds,valid-complete-object-locator,consecutive-executable-slots")
+PE_FIELD("msvc-unwind", "code", 6, "pe-data-bounds,valid-fh3-state-map,monotonic-states,code-actions")
+PE_FIELD("msvc-catch", "code", 6, "pe-data-bounds,valid-fh3-try-map,valid-handler-arrays,validated-types,code-handler")
+PE_FIELD("msvc-seh-filter", "code", 6, "pe-data-bounds,valid-eh4-cookie,ordered-scope-table,code-filter")
+PE_FIELD("msvc-seh-handler", "code", 6, "pe-data-bounds,valid-eh4-cookie,ordered-scope-table,code-handler")
+PE_FIELD("msvc-finally", "code", 6, "pe-data-bounds,valid-eh4-cookie,ordered-scope-table,code-handler")
+PE_FIELD("msvc-split-integers", "literal", -5, "pe-data-bounds,writable-data,validated-scalar-row,no-relocations")
+PE_FIELD("msvc-type-name", "literal", -8, "pe-data-bounds,writable-data,valid-type-descriptor,terminated-decorated-name")
+PE_FIELD("msvc-ascii-tail", "literal", -10, "pe-data-bounds,readonly-data,terminated-printable-sequence,mapped-address-shape,no-relocations")
+PE_FIELD("msvc-utf16", "literal", -10, "pe-data-bounds,readonly-data,terminated-wide-sequence,mapped-address-shape,no-relocations")
+PE_FIELD("msvc-crt-xc", "code", 6, "pe-data-bounds,iat-anchored,ordered-sentinel-arrays,executable-targets")
+PE_FIELD("msvc-crt-xi", "code", 6, "pe-data-bounds,iat-anchored,ordered-sentinel-arrays,executable-targets")
+PE_FIELD("msvc-crt-xp", "code", 6, "pe-data-bounds,iat-anchored,ordered-sentinel-arrays,executable-targets")
+PE_FIELD("msvc-crt-xt", "code", 6, "pe-data-bounds,iat-anchored,ordered-sentinel-arrays,executable-targets")

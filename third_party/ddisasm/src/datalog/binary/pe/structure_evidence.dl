@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2026 StackAndPointer
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The loader describes the layout. Only the analysis can determine whether
+// a field is consistent with independently decoded bytes and final code.
+.decl pe_msvc_field(Owner:address,Site:address,Value:address,Width:unsigned,Kind:symbol)
+.input pe_msvc_field
+
+.decl pe_msvc_policy(Kind:symbol,Role:symbol,Weight:number,Conditions:symbol)
+#define PE_FIELD(K,R,W,C) pe_msvc_policy(K,R,W,C).
+#include "structure_policy.inc"
+#undef PE_FIELD
+
+.decl pe_msvc_candidate(Owner:address,Site:address,Value:address,Width:unsigned,Kind:symbol)
+pe_msvc_candidate(Owner,Site,Value,Width,Kind):-
+    binary_format("PE"),
+    pe_msvc_field(Owner,Site,Value,Width,Kind),
+    arch.pointer_size(Width),
+    address_in_data(Site,Value),
+    data_segment(Begin,End),
+    Begin <= Owner, Owner <= Site, Site + Width <= End.
+
+// Reject conflicting interpretations on either side of an overlap.
+.decl pe_msvc_conflict(Site:address)
+pe_msvc_conflict(Site):-
+    pe_msvc_candidate(Owner,Site,_,_,_),
+    pe_msvc_candidate(Other,Site,_,_,_),
+    Owner != Other.
+
+pe_msvc_conflict(Site):-
+    pe_msvc_candidate(_,Site,_,_,Kind),
+    pe_msvc_candidate(_,Site,_,_,OtherKind),
+    Kind != OtherKind.
+
+pe_msvc_conflict(Site),
+pe_msvc_conflict(Next):-
+    pe_msvc_candidate(_,Site,_,Width,_),
+    Delta = range(1,Width),
+    Next = Site + Delta,
+    pe_msvc_candidate(_,Next,_,_,_).
+
+.decl pe_msvc_structure(Owner:address,Site:address,Value:address,Width:unsigned,Role:symbol,Kind:symbol,RuleId:symbol,RuleVersion:unsigned,Conditions:symbol)
+.output pe_msvc_structure
+pe_msvc_structure(Owner,Site,Value,Width,Role,Kind,RuleId,1,Conditions):-
+    pe_msvc_candidate(Owner,Site,Value,Width,Kind),
+    !pe_msvc_conflict(Site),
+    pe_msvc_policy(Kind,Role,_,Conditions),
+    RuleId = cat("PE-", Kind).
+
+// Scoring cannot create a target, override a relocation with a literal,
+// or resolve a pointer to an interior instruction by itself.
+data_object_point(Site,Width,"symbol",Weight,Kind):-
+    pe_msvc_structure(_,Site,Value,Width,"code",Kind,_,_,_),
+    pe_msvc_policy(Kind,"code",Weight,_),
+    data_object_candidate(Site,Width,"symbol"),
+    address_in_data_refined(Site,Value),
+    block(Value),
+    !known_code(Value).
+
+data_object_point(Site,Width,"symbol",Weight,Kind):-
+    pe_msvc_structure(_,Site,_,Width,"literal",Kind,_,_,_),
+    pe_msvc_policy(Kind,"literal",Weight,_),
+    data_object_candidate(Site,Width,"symbol"),
+    !relocation(Site,_,_,_,_,_,_).

@@ -1,0 +1,11 @@
+case|rule|label
+table-peer-recovers-entry|PE-msvc-vftable@1|entry
+entry-inside-instruction|PE-msvc-vftable@1|not-entry
+literal-field-is-not-entry|PE-msvc-vftable@1|not-entry
+unsymbolized-peer-is-not-support|PE-msvc-vftable@1|not-entry
+decoded-single-instruction|PE-msvc-vftable@1|not-entry
+legal-opcode-data-without-entry-evidence|PE-msvc-vftable@1|not-entry
+integer-coincides-with-executable-address|PE-msvc-vftable@1|not-entry
+code-role-points-to-initialized-data|PE-msvc-vftable@1|not-entry
+prior-known-code-cannot-self-confirm|PE-msvc-vftable@1|not-entry
+hole-table-recovers-entry|PE-msvc-vftable@1|entry

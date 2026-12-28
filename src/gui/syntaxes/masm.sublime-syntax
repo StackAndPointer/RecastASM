@@ -1,0 +1,93 @@
+%YAML 1.2
+---
+name: MASM
+file_extensions: [asm, inc]
+scope: source.masm
+variables:
+  ident: '[A-Za-z_?$@.][A-Za-z0-9_?$@.]*'
+  left: '(?<![A-Za-z0-9_?$@.])'
+  right: '(?![A-Za-z0-9_?$@.])'
+  address: '[0-9][0-9A-Fa-f]{5,15}'
+  type: '(?:DB|DW|DD|DQ|DT|DF|BYTE|SBYTE|WORD|SWORD|DWORD|SDWORD|FWORD|QWORD|TBYTE|OWORD|XMMWORD|YMMWORD|ZMMWORD|REAL4|REAL8|REAL10)'
+contexts:
+  main:
+    - match: '(?i)^\x{FEFF}?[ \t]*(COMMENT){{right}}[ \t]+(\S)'
+      scope: comment.masm
+      push: comment-block
+    - match: '(?i)^\x{FEFF}?[ \t]*({{ident}})[ \t]+(PROC|ENDP|PROTO|MACRO|ENDM){{right}}'
+      captures:
+        1: entity.function.masm
+        2: directive.masm
+      push: operands
+    - match: '(?i)^\x{FEFF}?[ \t]*({{ident}})[ \t]+(SEGMENT|ENDS|STRUCT|STRUC|UNION|LABEL|TYPEDEF|EQU|TEXTEQU|RECORD|{{type}}){{right}}(?![ \t]+PTR{{right}})'
+      captures:
+        1: entity.symbol.masm
+        2: directive.masm
+      push: operands
+    - match: '(?i)^\x{FEFF}?[ \t]*(INCLUDELIB|INCLUDE){{right}}'
+      captures:
+        1: directive.masm
+      push: include-operand
+    - match: '^\x{FEFF}?[ \t]*(?:({{address}})[ \t]*:|({{ident}})[ \t]*::?)'
+      captures:
+        1: entity.address.masm
+        2: entity.symbol.masm
+      push: statement
+    - match: '^\x{FEFF}?[ \t]*(?={{ident}})'
+      push: statement
+    - include: atoms
+
+  statement:
+    - match: '(?i){{left}}(?:OPTION|PUBLIC|EXTERN|EXTRN|EXTERNDEF|ALIAS|ASSUME|ALIGN|EVEN|END|ORG|TITLE|SUBTITLE|SUBTTL|PAGE|PURGE|INVOKE|LOCAL|COMMENT|PROC|ENDP|PROTO|ENDM|EXITM|ECHO|EQU|TEXTEQU|CATSTR|SUBSTR|SIZESTR|INSTR|FOR|FORC|IRP|IRPC|REPEAT|WHILE|GOTO|IF|IFE|IFDEF|IFNDEF|IFB|IFNB|IFIDN|IFIDNI|IFDIF|IFDIFI|ELSE|ELSEIF|ENDIF|\.(?:CODE|DATA\?|DATA|CONST|MODEL|STACK|STARTUP|EXIT|DOSSEG|LISTALL|LIST|NOLIST|RADIX|SAFESEH|SAVEXMM128|SAVEREG|ALLOCSTACK|PUSHREG|PUSHFRAME|SETFRAME|ENDPROLOG|IF|ELSEIF|ELSE|ENDIF|WHILE|ENDW|REPEAT|UNTILCXZ|UNTIL|BREAK|CONTINUE|[1-6]86P?|MMX|XMM|K3D)|{{type}}){{right}}'
+      scope: directive.masm
+      set: operands
+    - match: '(?i){{left}}(?:LOCK|REP(?:E|NE|Z|NZ)?|XACQUIRE|XRELEASE|BND|NOTRACK){{right}}'
+      scope: instruction.masm
+    - match: '{{ident}}'
+      scope: candidate.mnemonic.masm
+      set: operands
+    - match: '(?=\r?$)'
+      pop: true
+    - include: atoms
+
+  operands:
+    - match: '(?=\r?$)'
+      pop: true
+    - include: atoms
+
+  include-operand:
+    - match: '(?=\r?$)'
+      pop: true
+    - include: strings
+    - match: '<[^>\r\n]*>'
+      scope: string.masm
+    - match: ';[^\r\n]*'
+      scope: comment.masm
+    - match: '[^ \t;''"<\r\n][^; \t\r\n]*'
+      scope: string.masm
+
+  comment-block:
+    - meta_scope: comment.masm
+    - match: '\2'
+      pop: true
+
+  strings:
+    - match: '"(?:[^"\r\n]|"")*(?:"|(?=\r?$))'
+      scope: string.masm
+    - match: '''(?:[^''\r\n]|'''')*(?:''|(?=\r?$))'
+      scope: string.masm
+
+  atoms:
+    - match: ';[^\r\n]*'
+      scope: comment.masm
+    - include: strings
+    - match: '(?i){{left}}(?:[0-9]+(?:\.[0-9]*)(?:e[+-]?[0-9]+)?|\.[0-9]+(?:e[+-]?[0-9]+)?|[0-9]+e[+-]?[0-9]+|0x[0-9a-f]+|[0-9][0-9a-f]*[hr]|[01]+[by]|[0-7]+[oq]|[0-9]+[dt]?){{right}}'
+      scope: number.masm
+    - match: '(?i){{left}}(?:{{type}}|PTR|OFFSET|IMAGEREL|SECTIONREL|SEG|THIS|DUP|LENGTHOF|LENGTH|SIZEOF|SIZE|TYPE|OPATTR|HIGHWORD|LOWWORD|HIGH|LOW|SHORT|NEAR|FAR|FLAT|FRAME|USES){{right}}'
+      scope: directive.masm
+    - match: '(?i){{left}}(?:AND|OR|XOR|NOT|MOD|SHL|SHR|EQ|NE|LT|LE|GT|GE|MASK|WIDTH){{right}}'
+      scope: operator.masm
+    - match: '(?i){{left}}ST\([0-7]\){{right}}'
+      scope: register.masm
+    - match: '{{left}}{{ident}}'
+      scope: candidate.operand.masm
